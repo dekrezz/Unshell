@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache 2.0 License" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" /></a>
-  <a href="https://github.com/dekrezz/Unshell/releases"><img alt="Version 2.6.0" src="https://img.shields.io/badge/version-2.6.0-blue.svg" /></a>
+  <a href="https://github.com/dekrezz/Unshell/releases"><img alt="Version 2.6.1" src="https://img.shields.io/badge/version-2.6.1-blue.svg" /></a>
   <img alt="Manifest V3" src="https://img.shields.io/badge/manifest-V3-111111.svg" />
   <img alt="Chrome and Firefox" src="https://img.shields.io/badge/browsers-Chrome%20%7C%20Firefox-4d6bfe.svg" />
 </p>
