@@ -441,51 +441,178 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     return null;
   }
 
-  // Collect candidate turn elements, deepest-first so nested wrappers don't
-  // swallow their own children.
-  function collectTurns() {
-    const attributeSelector = ROLE_ATTRIBUTES.map(a => `[${a}]`).join(', ');
-    let nodes = Array.from(document.querySelectorAll(attributeSelector));
-
-    if (nodes.length < 2) {
-      nodes = Array.from(document.querySelectorAll(
-        'article[data-testid*="turn"], [data-testid*="message"], user-query, model-response, ' +
+  // The selector tier the page's turns answer to. A copy picks it once: a
+  // stretch of a scrolled thread with fewer role-marked turns mounted must not
+  // be read by a different tier than the rest. On a known chat host's thread
+  // one turn is enough: a virtualised thread may mount only the tall one in
+  // view.
+  function turnSelector(known) {
+    const tiers = [
+      [ROLE_ATTRIBUTES.map(a => `[${a}]`).join(', '), 2],
+      ['article[data-testid*="turn"], [data-testid*="message"], user-query, model-response, ' +
         '[class*="message-row"], [class*="chat-message"], [class*="message-bubble"], ' +
         '[class*="user-message"], [class*="assistant-message"], [class*="ChatMessage"], ' +
         // Self-hosted front-ends often label nothing but the bubble itself.
-        '[class*="chat-bubble"], [class*="chatBubble"], [class*="message-item"], [class*="messageItem"]'
-      ));
-    }
-
-    if (nodes.length < 2) {
+        '[class*="chat-bubble"], [class*="chatBubble"], [class*="message-item"], [class*="messageItem"]', 2],
       // Last resort for unknown UIs: repeated sibling bubbles under one parent.
       // Requiring several of them keeps articles and comment lists out.
-      const generic = Array.from(document.querySelectorAll('[class*="bubble"], [class*="msg"], [class*="turn"]'));
-      if (generic.length >= 4) nodes = generic;
-    }
-
-    // Drop anything that is an ancestor of another candidate: we want leaves.
-    return nodes.filter(node => !nodes.some(other => other !== node && node.contains(other)));
+      ['[class*="bubble"], [class*="msg"], [class*="turn"]', 4]
+    ];
+    const tier = tiers.find(([selector, least]) => document.querySelectorAll(selector).length >= least) ||
+      (known && tiers.slice(0, 2).find(([selector]) => document.querySelector(selector)));
+    return tier ? tier[0] : '';
   }
 
-  function extractFromDom(site, createTurndown) {
-    const turns = collectTurns();
-    if (turns.length < 2) return null;
+  // The turns mounted right now under root, in page order. Anything that
+  // holds another candidate is a wrapper: we want leaves.
+  function collectTurns(selector, root = document) {
+    if (!selector) return [];
+    return Array.from(root.querySelectorAll(selector)).filter(node => !node.querySelector(selector));
+  }
+
+  function describeTurn(el) {
+    const role = roleFromAttributes(el) || roleFromHints(el);
+    return { el, role, key: `${role}\n${compactText(el.textContent)}` };
+  }
+
+  // Whether a turn's element is still on the page showing that turn. A
+  // virtualised list may drop the element or reuse it for another turn.
+  function shows(turn) {
+    return turn.el.isConnected && describeTurn(turn.el).key === turn.key;
+  }
+
+  // A turn seen again is the same turn: the same element, or, once the page
+  // has dropped or reused that element, the same speaker and text. Two
+  // identical turns that are both on the page are two turns. The newest turn
+  // may still be growing, so it also matches a sighting that extends it.
+  function sameTurn(a, b, last) {
+    return (a.el === b.el || !shows(a)) && (a.key === b.key || (last && b.key.startsWith(a.key)));
+  }
+
+  const CHANGED_WHILE_READING = 'messages changed while the chat was being read (is a reply still being written?), so some may be missing or repeated';
+
+  async function extractFromDom(site, createTurndown, settings, deadline) {
+    const known = !!site && isThreadUrl(site, window.location);
+    const selector = turnSelector(known);
+    const start = collectTurns(selector);
+    if (start.length < (known ? 1 : 2)) return null;
+
+    // The scroller the thread's turns sit in: a composer or a sidebar item
+    // that matches the selector sits outside it, and a sidebar list can
+    // outnumber the screenful of turns a virtualised thread mounts. Turns
+    // with a speaker vote when any have one; a turn with no scroller only
+    // counts when none has one.
+    const voters = start.some(el => describeTurn(el).role) ? start.filter(el => describeTurn(el).role) : start;
+    const votes = new Map();
+    voters.forEach(el => {
+      const node = threadScroller(el);
+      if (node) votes.set(node, (votes.get(node) || 0) + 1);
+    });
+    const scroller = votes.size ? Array.from(votes).sort((a, b) => b[1] - a[1])[0][0] : null;
+    const root = scroller || document;
+
+    const kept = [];
+    let changed = false;
+    const refresh = (turn, seen) => {
+      if (turn.key !== seen.key) {
+        turn.key = seen.key;
+        turn.clone = seen.el.cloneNode(true);
+        changed = true;
+      }
+      turn.el = seen.el;
+      return turn;
+    };
+    const visit = () => {
+      const before = kept.length;
+      const mounted = collectTurns(selector, root).map(describeTurn);
+      // Kept turns still on the page take the page's order, so a turn mounted
+      // between two of them lands in its place. Only what the page dropped
+      // or rebuilt is laid over by text.
+      const onPage = new Map(mounted.map(turn => [turn.el, turn]));
+      // A kept turn whose element now shows other text (a ticking relative
+      // time, a body rendered late, a reply rewritten as it streams) is still
+      // that turn, unless its own text is still on the page or the element
+      // moved past the next kept turn: then the page reused the element.
+      const keys = new Set(mounted.map(turn => turn.key));
+      let cut = kept.length;
+      while (cut && onPage.has(kept[cut - 1].el)) {
+        const turn = kept[cut - 1];
+        const seen = onPage.get(turn.el);
+        if (!sameTurn(turn, seen, cut === kept.length) && (keys.has(turn.key) ||
+            (cut < kept.length && mounted.indexOf(seen) > mounted.indexOf(onPage.get(kept[cut].el))))) break;
+        cut--;
+      }
+      const live = new Map(kept.splice(cut).map(turn => [turn.el, turn]));
+      const stretch = mounted.map(seen => live.has(seen.el) ? refresh(live.get(seen.el), seen) : seen);
+      const first = stretch.findIndex(turn => live.has(turn.el));
+      // A kept turn the page keeps mounted away from its place (a pinned or
+      // focused item) is already kept.
+      const held = new Map(kept.map(turn => [turn.el, turn.key]));
+      const fresh = (first < 0 ? stretch : stretch.slice(0, first)).filter(seen => held.get(seen.el) !== seen.key);
+      const head = kept.length;
+      const overlap = mergeTurns(kept, fresh, (a, b) => sameTurn(a, b, a === kept[kept.length - 1]), refresh);
+      if (first >= 0) {
+        // What the kept tail does not continue lands before the live turns,
+        // in the middle of what was read.
+        if (head && overlap < fresh.length) changed = true;
+        kept.push(...stretch.slice(first));
+      } else if (before && fresh.length && !overlap) changed = true;
+      // Copied while mounted: an element that leaves the page is gone or reused.
+      kept.forEach(turn => { if (!turn.clone) turn.clone = turn.el.cloneNode(true); });
+      return kept.length - before;
+    };
+
+    let history = 'complete';
+    if (scroller) {
+      const startKeys = start.filter(el => scroller.contains(el)).map(el => describeTurn(el).key);
+      // History stops loading once the range is covered. Only a chat that
+      // keeps its turns mounted can prove that: a virtualised one never shows
+      // more than a screenful.
+      const range = resolveRange(settings);
+      const need = range.mode === 'all' || start.some(el => turnTimestamp(el)) ? Infinity : resolveLimit(settings);
+      const enough = () => collectTurns(selector, scroller).filter(el => describeTurn(el).role === 'user').length > need;
+      await keepPlace(scroller, async () => {
+        history = await loadHistory(scroller, selector, enough, Date.now() + HISTORY_SHARE * (deadline - Date.now()));
+        // One read takes a thread whose turns run without a gap from its
+        // top, on screen now, to its end, on screen after a jump that mounts
+        // or drops nothing. Anything else is walked.
+        const atTop = collectTurns(selector, scroller);
+        const span = turnSpan(scroller, atTop);
+        let whole = !!span && span.above < scroller.clientHeight;
+        if (whole) {
+          scroller.scrollTop = scrollRange(scroller)[1];
+          await sleep(STEP_WAIT);
+          const atEnd = collectTurns(selector, scroller);
+          const end = turnSpan(scroller, atEnd);
+          whole = !!end && scroller.scrollHeight - end.reach < scroller.clientHeight &&
+            atEnd.length === atTop.length && atEnd.every((el, i) => el === atTop[i]);
+        }
+        if (whole) visit();
+        else await walkDown(scroller, visit, deadline, (site && site.label) || window.location.hostname);
+      });
+      const seen = new Set(kept.map(turn => turn.key));
+      if (!startKeys.every(key => seen.has(key))) changed = true;
+    } else {
+      visit();
+    }
 
     const messages = [];
-    turns.forEach((turn, index) => {
-      const role = roleFromAttributes(turn) ||
-                   roleFromHints(turn) ||
-                   // Nothing labelled: chats alternate, and the first turn is
-                   // the user's. Better than dropping the transcript.
-                   (index % 2 === 0 ? 'user' : 'assistant');
-      const text = turnToMarkdown(turn, createTurndown);
-      if (text) messages.push({ role, text, time: turnTimestamp(turn) });
+    kept.forEach((turn, index) => {
+      // Nothing labelled: chats alternate, and the first turn is the user's.
+      // Better than dropping the transcript.
+      const role = turn.role || (index % 2 === 0 ? 'user' : 'assistant');
+      const text = turnToMarkdown(turn.clone, createTurndown);
+      if (text) messages.push({ role, text, time: turnTimestamp(turn.clone) });
     });
 
     if (messages.length < 2) return null;
-    logger.log('Chat extracted from DOM', { site: site ? site.id : 'generic', turns: messages.length });
-    return { title: document.title.replace(/\s*[|·—-]\s*(?:ChatGPT|Claude|Gemini|Grok|Perplexity|DeepSeek|Copilot).*$/i, '').trim(), messages };
+    logger.log('Chat extracted from DOM', { site: site ? site.id : 'generic', turns: messages.length, history });
+    return {
+      title: document.title.replace(/\s*[|·—-]\s*(?:ChatGPT|Claude|Gemini|Grok|Perplexity|DeepSeek|Copilot).*$/i, '').trim(),
+      messages,
+      olderMissing: history !== 'complete',
+      incomplete: changed ? CHANGED_WHILE_READING : ''
+    };
   }
 
   function turnToMarkdown(turn, createTurndown) {
@@ -651,8 +778,34 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     }) || null;
   }
 
-  function googleScroller() {
-    const anchor = document.querySelector('[data-container-id="main-col"]');
+  // Copy Chat on a chat read from the page walks the thread: older turns load
+  // only when it reaches its top, and a long thread unmounts the turns that
+  // are off screen. The whole copy, an API attempt before it included, has
+  // WALK_BUDGET; content.js waits that much longer for a chat copy.
+  const WALK_BUDGET = 45000;
+  // Loading history may take this share of what is left, so a slow site still
+  // leaves time to read what did load.
+  const HISTORY_SHARE = 0.6;
+  // A round at the top that brings nothing within the wait, twice in a row, is
+  // the start of the chat. The wait grows to twice the slowest load seen.
+  const HISTORY_WAIT = 1500;
+  const HISTORY_IDLE_ROUNDS = 2;
+  const POLL = 100;
+  const STEP_WAIT = 100;
+  const LOADERS = '[aria-busy="true"], [role="progressbar"]';
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // [top, end] of a scroller's scrollTop. A column-reverse scroller is at 0 at
+  // its end and goes negative toward its top.
+  function scrollRange(node) {
+    const span = Math.max(0, node.scrollHeight - node.clientHeight);
+    return window.getComputedStyle(node).flexDirection === 'column-reverse' ? [-span, 0] : [0, span];
+  }
+
+  function threadScroller(anchor) {
     let node = anchor && anchor.parentElement;
     while (node && node !== document.documentElement) {
       const style = window.getComputedStyle(node);
@@ -662,6 +815,143 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     const root = document.scrollingElement;
     if (root && root.scrollHeight > root.clientHeight + 40) return root;
     return null;
+  }
+
+  // Runs work with the scroller jumping instantly (a stylesheet's smooth
+  // scrolling turns each write into an animation the walk outruns), then puts
+  // the reader back. The place is kept as the distance from the end: history
+  // loaded above it moves scrollTop, not the end.
+  async function keepPlace(scroller, work) {
+    const fromEnd = scrollRange(scroller)[1] - scroller.scrollTop;
+    const behavior = scroller.style.scrollBehavior;
+    scroller.style.scrollBehavior = 'auto';
+    try {
+      return await work();
+    } finally {
+      scroller.scrollTop = scrollRange(scroller)[1] - fromEnd;
+      scroller.style.scrollBehavior = behavior;
+    }
+  }
+
+  // Where the top of a scroller's content is on screen. The document's
+  // scroller moves its own box as it scrolls; an inner one does not.
+  function contentTop(scroller) {
+    const box = scroller.getBoundingClientRect().top;
+    return scroller === document.scrollingElement ? box : box - (scroller.scrollTop - scrollRange(scroller)[0]);
+  }
+
+  // How the turns sit in the thread's content: the space above the first and
+  // the bottom of the last. Null when a turn has no box (no layout) or a gap
+  // between two turns exceeds the usual spacing by the shortest turn's
+  // height, since an unmounted turn could sit there. The usual spacing is what
+  // three gaps in four stay within: a thread may alternate a tight gap and a
+  // wide one (an action rail under each reply). Fewer than four gaps are too
+  // few to tell, and count as none.
+  function turnSpan(scroller, turns) {
+    const boxes = turns.map(el => el.getBoundingClientRect()).sort((a, b) => a.top - b.top);
+    if (!boxes.length || boxes.some(box => !box.height)) return null;
+    const least = Math.min(...boxes.map(box => box.height));
+    const top = contentTop(scroller);
+    let reach = boxes[0].bottom - top;
+    const gaps = [];
+    for (const box of boxes.slice(1)) {
+      gaps.push(box.top - top - reach);
+      reach = Math.max(reach, box.bottom - top);
+    }
+    gaps.sort((a, b) => a - b);
+    const usual = gaps.length < 4 ? 0 : gaps[Math.ceil(gaps.length * 3 / 4) - 1];
+    if (gaps.length && gaps[gaps.length - 1] - usual >= least) return null;
+    return { above: boxes[0].top - top, reach };
+  }
+
+  // Older turns load when the thread reaches its top. Each round goes back to
+  // the top and waits for history: the first turn changing, or moving down
+  // in the thread as turns arrive above it. A reply growing at the bottom
+  // moves neither. A page already at its top gets no scroll event to load
+  // on, so the round first steps off it and back. A shown loader above the
+  // first turn that was not on the page before the walk keeps the round
+  // waiting. Returns 'complete', 'enough' (the range is covered) or 'cut'
+  // (out of time, or the page would not go to its top).
+  async function loadHistory(scroller, selector, enough, deadline) {
+    const standing = new Set(scroller.querySelectorAll(LOADERS));
+    const loading = () => {
+      const first = collectTurns(selector, scroller)[0];
+      return Array.from(scroller.querySelectorAll(LOADERS)).some(loader => !standing.has(loader) &&
+        loader.checkVisibility() &&
+        (!first || loader.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING));
+    };
+    // The first turn and its distance from the top of the thread's content.
+    // A virtualised list may rebuild the element on any scroll, so the turn
+    // is its text.
+    const firstTurn = () => {
+      const el = collectTurns(selector, scroller)[0];
+      return el ? { key: describeTurn(el).key, at: el.getBoundingClientRect().top - contentTop(scroller) } : { key: '', at: 0 };
+    };
+    let patience = HISTORY_WAIT;
+    for (let idle = 0; idle < HISTORY_IDLE_ROUNDS;) {
+      if (enough()) return 'enough';
+      const top = scrollRange(scroller)[0];
+      const started = Date.now();
+      if (scroller.scrollTop <= top) {
+        scroller.scrollTop = top + 25;
+        await sleep(POLL);
+      }
+      scroller.scrollTop = top;
+      if (Math.abs(scroller.scrollTop - top) > 4) return 'cut';
+      const before = firstTurn();
+      let grew = false;
+      while (!grew && (Date.now() - started < patience || loading())) {
+        if (Date.now() >= deadline) return 'cut';
+        await sleep(POLL);
+        const now = firstTurn();
+        grew = now.key !== before.key || now.at > before.at + 4;
+      }
+      if (grew) {
+        idle = 0;
+        patience = Math.max(patience, 2 * (Date.now() - started));
+      } else {
+        idle++;
+      }
+    }
+    return 'complete';
+  }
+
+  // Walks from the top of the thread to its end and lets visit() read what is
+  // mounted at each stop; visit() returns how many turns it added. A step is
+  // 0.85 of the view, so each stop shares a turn with the one before. The
+  // walk ends at the first stop that adds nothing once a step has reached
+  // the end as it was then: a reply still being written keeps moving it. The
+  // newest turns are at the end, so a walk that cannot get there copies
+  // nothing, unless nothing past its first stop was new.
+  async function walkDown(scroller, visit, deadline, label) {
+    scroller.scrollTop = scrollRange(scroller)[0];
+    let reached = false;
+    let later = false;
+    let grew = false;
+    for (;;) {
+      await sleep(STEP_WAIT);
+      const added = visit();
+      if (!added && reached) return;
+      if (later && added) grew = true;
+      later = true;
+      if (Date.now() > deadline) {
+        // No stop after the first added a turn: the page had every turn
+        // mounted from the start, and the end only has to confirm it.
+        if (!grew) {
+          scroller.scrollTop = scrollRange(scroller)[1];
+          await sleep(STEP_WAIT);
+          if (!visit()) return;
+        }
+        throw extractionError(`${label}: this chat did not finish reading from the page in ${WALK_BUDGET / 1000} s, so the newest messages were not reached and nothing was copied.`);
+      }
+      const end = scrollRange(scroller)[1];
+      const at = scroller.scrollTop;
+      scroller.scrollTop = Math.min(end, at + Math.max(240, scroller.clientHeight * 0.85));
+      if (scroller.scrollTop <= at && at < end - 4) {
+        throw extractionError(`${label}: the page stopped scrolling ${Math.round(end - at)} px before the end of the chat, so the newest messages could not be read and nothing was copied.`);
+      }
+      reached = scroller.scrollTop >= end - 4;
+    }
   }
 
   // The turns mounted right now, in page order. The question is kept as the
@@ -682,58 +972,48 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
   }
 
   // A turn whose column was not mounted yet has no answer, and matches the
-  // same question with one.
-  function sameGoogleTurn(a, b) {
-    return a.question === b.question && (!a.answer || !b.answer || a.answer === b.answer);
+  // same question with one. The newest answer may still be growing, so it
+  // also matches a sighting that extends it.
+  function sameGoogleTurn(a, b, last) {
+    return a.question === b.question &&
+      (!a.answer || !b.answer || a.answer === b.answer || (last && b.answer.startsWith(a.answer)));
   }
 
-  // Each pass of the walk sees the stretch of the thread that is mounted. The
+  // Each stop of the walk sees the stretch of the thread that is mounted. The
   // walk runs top to bottom, so a stretch begins inside the one before it or
   // right after it: it is laid over the longest tail of what is kept that it
-  // continues, and only what runs past that tail is new. A question is not an
-  // identity — "continue" asked twice is two turns — so a turn matches only on
-  // its question *and* its answer.
-  function mergeGoogleTurns(kept, mounted) {
+  // continues, and only what runs past that tail is new. update() refreshes a
+  // kept turn from its new sighting. Returns the overlap.
+  function mergeTurns(kept, mounted, same, update) {
     let overlap = Math.min(kept.length, mounted.length);
     for (; overlap > 0; overlap--) {
       const start = kept.length - overlap;
       let continues = true;
-      for (let i = 0; i < overlap && continues; i++) continues = sameGoogleTurn(kept[start + i], mounted[i]);
+      for (let i = 0; i < overlap && continues; i++) continues = same(kept[start + i], mounted[i]);
       if (continues) break;
     }
-    for (let i = 0; i < overlap; i++) {
-      const turn = kept[kept.length - overlap + i];
-      if (!turn.answer && mounted[i].answer) turn.answer = mounted[i].answer;
-    }
+    const start = kept.length - overlap;
+    for (let i = 0; i < overlap; i++) update(kept[start + i], mounted[i]);
     for (let i = overlap; i < mounted.length; i++) kept.push(mounted[i]);
+    return overlap;
   }
 
   async function extractGoogleAiMode(createTurndown) {
     const query = compactText(new URLSearchParams(window.location.search).get('q'));
-    const scroller = googleScroller();
-    const saved = scroller ? scroller.scrollTop : window.scrollY;
     const turns = [];
-    try {
-      const node = scroller || document.scrollingElement;
-      if (node) node.scrollTop = 0;
-      // A turn that is mounted only while it is near the viewport has to be
-      // visited. Two idle passes at the bottom means the walk has seen the
-      // thread that is actually rendered, including a one-exchange page.
-      let idle = 0;
-      for (let step = 0; step < 40 && idle < 2; step++) {
-        await new Promise(resolve => setTimeout(resolve, 60));
-        const before = turns.length;
-        mergeGoogleTurns(turns, googleMountedTurns(createTurndown));
-        if (!node) break;
-        const max = Math.max(0, node.scrollHeight - node.clientHeight);
-        if (node.scrollTop >= max - 4) idle++;
-        else node.scrollTop = Math.min(max, node.scrollTop + Math.max(240, node.clientHeight * 0.85));
-        if (turns.length !== before) idle = 0;
-      }
-    } finally {
-      if (scroller) scroller.scrollTop = saved;
-      else window.scrollTo(0, saved);
-    }
+    // A question is not an identity: "continue" asked twice is two turns, so
+    // a turn matches on its question and its answer.
+    const visit = () => {
+      const before = turns.length;
+      const same = (a, b) => sameGoogleTurn(a, b, a === turns[turns.length - 1]);
+      mergeTurns(turns, googleMountedTurns(createTurndown), same, (turn, seen) => {
+        if (seen.answer) turn.answer = seen.answer;
+      });
+      return turns.length - before;
+    };
+    const scroller = threadScroller(document.querySelector('[data-container-id="main-col"]'));
+    if (scroller) await keepPlace(scroller, () => walkDown(scroller, visit, Date.now() + WALK_BUDGET, 'Google AI Mode'));
+    else visit();
 
     const questions = stripGoogleLabels(turns.map(turn => turn.question), query);
     const messages = [];
@@ -1273,6 +1553,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     let kept = groups;
     let rangeNote = '';
     let notice = '';
+    const older = !!conversation.olderMissing;
 
     if (range.mode === 'days') {
       const times = groups.map(exchangeTime);
@@ -1307,13 +1588,22 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     const messages = kept.reduce((all, group) => all.concat(group.messages), []);
     if (!messages.length) return null;
 
+    // What a chat read from the page could not get, said in the copy and in
+    // the popup. Older history matters only when the range reached for it.
+    const gaps = [];
+    if (older && kept.length === groups.length) {
+      gaps.push('older messages did not finish loading; the copy starts at the oldest one that loaded');
+    }
+    if (conversation.incomplete) gaps.push(conversation.incomplete);
+
     // A local front-end has no brand name; the origin is the honest label.
     const label = (site && site.label) || window.location.hostname || 'Chat';
     const header = [
       `# ${conversation.title || 'Conversation'}`,
       '',
       `**Source:** ${label} — ${pageUrl()}`,
-      `**Exchanges:** ${kept.length} of ${groups.length}${rangeNote}`,
+      `**Exchanges:** ${kept.length} of ${older ? 'at least ' : ''}${groups.length}${rangeNote}`,
+      ...gaps.map(gap => `**Note:** Incomplete copy: ${gap}.`),
       `**Messages:** ${messages.length}`,
       `**Exported:** ${formatTime(new Date().toISOString())}`
     ].join('\n');
@@ -1328,7 +1618,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
 
     return {
       markdown: `${header}\n\n---\n\n${body}`,
-      notice,
+      notice: [notice].concat(gaps.map(gap => `incomplete copy: ${gap}`)).filter(Boolean).join('; '),
       url: pageUrl(),
       articleData: {
         title: conversation.title || document.title,
@@ -1349,7 +1639,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
   function inspect() {
     const site = getSite(window.location);
     const onThread = site ? isThreadUrl(site, window.location) : false;
-    const turns = collectTurns();
+    const turns = collectTurns(turnSelector(onThread));
     const labelled = turns.filter(turn => roleFromAttributes(turn) || roleFromHints(turn)).length;
 
     const exchanges = turns.length ? groupExchanges(
@@ -1363,7 +1653,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     // require the page to say who is speaking on most turns — otherwise a
     // comment thread or a forum would light the button up on a page that has
     // no conversation to copy.
-    const knownChat = !!site && onThread && (!!site.api || !!site.extract || turns.length >= 2);
+    const knownChat = !!site && onThread && (!!site.api || !!site.extract || turns.length > 0);
     const looksLikeChat = turns.length >= 4 && labelled >= Math.ceil(turns.length / 2);
 
     return {
@@ -1380,6 +1670,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     logger = (deps && deps.logger) || logger;
     const createTurndown = deps && deps.createTurndown;
     const site = getSite(window.location);
+    const deadline = Date.now() + WALK_BUDGET;
 
     if (site && site.api && isThreadUrl(site, window.location)) {
       try {
@@ -1408,12 +1699,13 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
       return render(captured, site, chatSettings);
     }
 
-    const scraped = extractFromDom(site, createTurndown);
+    const scraped = await extractFromDom(site, createTurndown, settings || {}, deadline);
     if (!scraped) return null;
     return render(scraped, site, settings || {});
   }
 
   return {
+    WALK_BUDGET,
     getSite,
     inspect,
     convert,
@@ -1422,7 +1714,7 @@ var UnshellChat = typeof UnshellChat !== 'undefined' ? UnshellChat : (function (
     _internals: {
       extractGoogleAiMode,
       googleTurnHeadings,
-      isGoogleAiModeRoute, stripGoogleLabels, mergeGoogleTurns,
+      isGoogleAiModeRoute, stripGoogleLabels, mergeTurns,
       groupExchanges, resolveLimit, walkActiveBranch, roleFromHints, collectTurns, render, SITES }
   };
 })();

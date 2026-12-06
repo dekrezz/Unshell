@@ -14,10 +14,10 @@
     GENERAL: 'An error occurred during conversion.'
   };
 
-  const CONVERSION_TIMEOUT = 15000; // 15 seconds baseline (extended dynamically when scrolling lazy-loaded pages)
-  // What the last conversion took instead of what was asked, when it could not
-  // follow the setting (a chat range by date on a chat with no dates). Reset at
-  // the start of every conversion and sent with its result.
+  const CONVERSION_TIMEOUT = 15000; // 15 seconds baseline (extended for a chat copy and when scrolling lazy-loaded pages)
+  // What the last conversion took instead of what was asked, or what it could
+  // not get: a chat range by date on a chat with no dates, an incomplete chat
+  // copy. Reset at the start of every conversion and sent with its result.
   let conversionNotice = '';
   const MAX_DEBUG_LOG_ENTRIES = 500; // Keep memory usage in check
   const SCROLL_LOAD_DELAY = 300; // ms to wait after scroll for content to load
@@ -197,9 +197,13 @@
         (requestSettings.xMode !== false &&
          typeof UnshellX !== 'undefined' &&
          UnshellX.isXPage(window.location));
-      const conversionTimeout = needsScrollHeadroom
-        ? CONVERSION_TIMEOUT + SCROLL_TIMEOUT_HEADROOM
-        : CONVERSION_TIMEOUT;
+      // A chat copy walks the thread itself within UnshellChat.WALK_BUDGET and
+      // says what it could not get; the timer only has to outlast it.
+      const conversionTimeout = requestSettings.contentScope === 'chat' && typeof UnshellChat !== 'undefined'
+        ? CONVERSION_TIMEOUT + UnshellChat.WALK_BUDGET
+        : needsScrollHeadroom
+          ? CONVERSION_TIMEOUT + SCROLL_TIMEOUT_HEADROOM
+          : CONVERSION_TIMEOUT;
       const timeoutId = setTimeout(() => {
         sendResponse({
           success: false,
@@ -790,11 +794,13 @@
     // pages where the user has explicitly opted out. We also skip the
     // scroll-pass when the user is converting a selection: scrolling moves
     // the page out from under them and `window.getSelection()` would be
-    // collapsed by the time we read it.
+    // collapsed by the time we read it. A chat copy walks its own thread, so
+    // the generic pass would only scroll it twice and lose the reader's place.
     let lazyLoadInfo = { isLazyLoaded: false, reason: null };
     let scrollResult = { scrolled: false, heightDelta: 0, contentChanged: false };
     const lazyLoadingEnabled = settings.triggerLazyLoading === true &&
-                               settings.contentScope !== 'selection';
+                               settings.contentScope !== 'selection' &&
+                               settings.contentScope !== 'chat';
 
     if (lazyLoadingEnabled) {
       lazyLoadInfo = detectLazyLoadingPattern();

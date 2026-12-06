@@ -234,8 +234,22 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
     }
   }
 
-  function isHiddenEmptyIframe(iframe) {
-    return !iframe.offsetParent && !iframe.src && !iframe.srcdoc;
+  // Ad slots, ad-tech hosts, consent frames and sync pixels. Their content is
+  // never the page's, so they are neither read nor counted as unreadable.
+  const AD_FRAME_LABEL = /google_ads|aswift_|3rd party ad|advertisement|taboola|outbrain|sp_message|consent/i;
+  const AD_FRAME_HOST = /(^|\.)(doubleclick\.net|googlesyndication\.com|amazon-adsystem\.com|adnxs\.com|criteo\.(com|net)|taboola\.com|outbrain\.com|teads\.tv|imasdk\.googleapis\.com)$/i;
+
+  function isJunkIframe(iframe, live) {
+    const label = [iframe.id, iframe.name, iframe.title, iframe.getAttribute('aria-label')].join(' ');
+    if (AD_FRAME_LABEL.test(label)) return true;
+    if (isHttpOrHttpsUrl(iframe.src) && AD_FRAME_HOST.test(new URL(iframe.src).hostname)) return true;
+    if (/^[01]$/.test(iframe.getAttribute('width')) || /^[01]$/.test(iframe.getAttribute('height'))) return true;
+    if (!live) return false;
+    // A drawn frame under 4px is a pixel; a hidden one (an inactive tab) is
+    // junk only when it loads nothing.
+    return iframe.checkVisibility()
+      ? iframe.offsetWidth < 4 || iframe.offsetHeight < 4
+      : !iframe.src && !iframe.srcdoc;
   }
 
   function isRemoteIframeSrc(iframe) {
@@ -279,7 +293,7 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
       const iframe = iframes[i];
       const iframeSrc = iframe.src || iframe.srcdoc || 'about:blank';
 
-      if (ctx.live && isHiddenEmptyIframe(iframe)) {
+      if (isJunkIframe(iframe, ctx.live)) {
         continue;
       }
 
@@ -365,7 +379,9 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
   }
 
   // fullPage / selection scope: the iframes are still present in the cloned
-  // content, so they are replaced in place.
+  // content, so they are replaced in place. convertDocument stamps each clone
+  // iframe with its index in the source document before anything is removed;
+  // only the selection, cut from the live page, has no stamp.
   function extractAndReplaceIframesFromCloned(ctx, content, preserveIframeLinks) {
     const originalIframes = Array.from(ctx.doc.querySelectorAll('iframe'));
     const { extractedContents, unreadableIframes } = collectIframeExtraction(
@@ -379,8 +395,11 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
       const iframe = clonedIframes[i];
       const iframeSrc = iframe.src || iframe.srcdoc || 'about:blank';
 
+      const index = iframe.hasAttribute('data-unshell-frame')
+        ? Number(iframe.getAttribute('data-unshell-frame'))
+        : i;
       const extractedContent = extractedContents.find(c =>
-        parseInt(c.getAttribute('data-iframe-index'), 10) === i
+        parseInt(c.getAttribute('data-iframe-index'), 10) === index
       );
 
       if (extractedContent) {
@@ -390,7 +409,8 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
           replacementDiv.appendChild(extractedContent.firstChild);
         }
         iframe.parentNode.replaceChild(replacementDiv, iframe);
-      } else if (preserveIframeLinks && iframeSrc && iframeSrc !== 'about:blank') {
+      } else if (preserveIframeLinks && iframeSrc && iframeSrc !== 'about:blank' &&
+                 !isJunkIframe(originalIframes[index], ctx.live)) {
         const iframeTitle = iframe.title || iframe.getAttribute('aria-label') || 'Embedded content';
         iframe.parentNode.replaceChild(
           createIframePlaceholder(ctx.doc, iframeSrc, iframeTitle), iframe);
@@ -538,6 +558,120 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
     }
   }
 
+  // ==========================================================================
+  // PAGE CLUTTER
+  // ==========================================================================
+  //
+  // Runs on the clone before Readability (which strips the class names these
+  // rules read) and before the full page is converted. Anything holding the
+  // article itself (CONTENT_SELECTOR, a table or code) is never removed.
+
+  const CONTENT_SELECTOR = 'main, article, [role="main"], [itemprop="articleBody"], h1';
+
+  // Named by vendor or by the site's own markup for the purpose.
+  const JUNK_SELECTOR = [
+    '.mw-editsection',
+    'ins.adsbygoogle', '[id^="google_ads_iframe"]', '[id^="div-gpt-ad"]',
+    '[data-google-query-id]', '[data-ad-slot]',
+    '[id^="taboola"]', '[class*="taboola"]', '.trc_related_container', '.OUTBRAIN',
+    '[data-widget-id^="AR_"]',
+    '#onetrust-consent-sdk', '#CybotCookiebotDialog', '#didomi-host', '#usercentrics-root',
+    '[id^="sp_message_container"]', '.qc-cmp2-container', '.fc-consent-root',
+    '#cmpbox', '#cmpwrapper', '.cc-window', '#iubenda-cs-banner',
+    '#disqus_thread', '[data-spotim-module]', '#coral_thread', '#comments', '.comments-area'
+  ].join(', ');
+
+  // Class-name words, matched one token at a time (ad-slot, ad_slot, adSlot;
+  // never "header" or "download"). camelCase is not split: a CSS-in-JS hash
+  // such as kULjAD would yield "ad". AD_TOKEN applies in both scopes;
+  // CHROME_TOKEN and the landmarks only on a full page and only outside the
+  // article, because inside it a "related" list on an index page is the page.
+  const AD_TOKEN = /^(ads?|adslot|adunit|advert|advertisement|advertising|sponsored|promoted|newsletter|subscribe|signup|paywall|consent|gdpr|share|sharing|sharebar)$/;
+  const CHROME_TOKEN = /^(breadcrumbs?|toolbar|nav|navbar|masthead|footer)$/;
+  // These words also name content (a "popular" plan, a restaurant's menu), so
+  // a block they name goes only when it is mostly links.
+  const LINK_LIST_TOKEN = /^(related|recommended|recommendations|trending|popular|tags|menu)$/;
+  const LANDMARK_SELECTOR = 'nav, header, footer, aside, dialog, [role="navigation"], [role="search"], ' +
+    '[role="banner"], [role="contentinfo"], [role="complementary"], [role="dialog"], ' +
+    '[role="alertdialog"], [role="tooltip"], [aria-modal="true"]';
+  // Inside one of these a header, footer or aside belongs to that section
+  // (HTML-AAM), so it is not page chrome and a header there is not the logo.
+  const SECTIONING = 'article, aside, main, nav, section';
+
+  function charCount(el) {
+    return el.textContent.replace(/\s+/g, '').length;
+  }
+
+  function linkCharCount(el) {
+    let count = 0;
+    el.querySelectorAll('a[href]').forEach(a => { count += charCount(a); });
+    return count;
+  }
+
+  function holdsContent(el) {
+    return el.matches(CONTENT_SELECTOR) || !!el.querySelector(CONTENT_SELECTOR + ', pre, table');
+  }
+
+  // Short, or mostly links, or a form: a widget, not prose.
+  function isFurniture(el) {
+    if (holdsContent(el)) return false;
+    const text = charCount(el);
+    const links = linkCharCount(el);
+    return text - links <= 400 &&
+      (text < 120 || links >= text / 2 || !!el.querySelector('form, input, button, select'));
+  }
+
+  // Live page only: a subtree the page does not draw (display:none, a closed
+  // dialog, the mobile copy of a menu) goes when it is empty or mostly links.
+  // Hidden prose stays whole: collapsed accordions, inactive tabs, closed
+  // details. Frames are left to isJunkIframe.
+  function removeUndrawn(live, clone) {
+    const cloneChildren = Array.from(clone.children);
+    for (let i = 0; i < live.children.length; i++) {
+      const el = live.children[i];
+      if (el.matches('pre, table, iframe')) continue;
+      if (!el.checkVisibility() && !el.closest('details') &&
+          getComputedStyle(el).display !== 'contents') {
+        const text = charCount(el);
+        if (!el.querySelector('pre, table, iframe') && (text === 0 || linkCharCount(el) >= text / 2)) {
+          cloneChildren[i].remove();
+        }
+        continue;
+      }
+      removeUndrawn(el, cloneChildren[i]);
+    }
+  }
+
+  function removePageClutter(body, fullPage) {
+    // Permalink anchors in headings: a pilcrow or a self-link makes the
+    // heading's wrapper look like a link block, and Readability drops it.
+    body.querySelectorAll(':is(h1, h2, h3, h4, h5, h6) a:not([href]), :is(h1, h2, h3, h4, h5, h6) a[href^="#"]')
+      .forEach(a => {
+        if (/^[\s#¶§]*$/.test(a.textContent)) a.remove();
+        else a.replaceWith(...a.childNodes);
+      });
+
+    body.querySelectorAll(JUNK_SELECTOR).forEach(el => {
+      if (el.isConnected && !holdsContent(el)) el.remove();
+    });
+
+    body.querySelectorAll('[class], ' + LANDMARK_SELECTOR).forEach(el => {
+      if (!el.isConnected) return;
+      const tokens = (el.getAttribute('class') || '')
+        .split(/[\s_-]+/)
+        .map(token => token.toLowerCase());
+      // An aside with no link or control is a note, not a sidebar.
+      const landmark = el.matches(LANDMARK_SELECTOR) &&
+        !(el.matches('header, footer, aside') && el.parentElement.closest(SECTIONING)) &&
+        !(el.matches('aside') && !el.querySelector('a[href], form, input, button, select'));
+      const candidate = tokens.some(token => AD_TOKEN.test(token)) ||
+        (fullPage && !el.parentElement.closest('main, article, [role="main"]') &&
+          (landmark || tokens.some(token => CHROME_TOKEN.test(token)) ||
+            (tokens.some(token => LINK_LIST_TOKEN.test(token)) && linkCharCount(el) >= charCount(el) / 2)));
+      if (candidate && isFurniture(el)) el.remove();
+    });
+  }
+
   // A data: URI is the image itself, inlined — favicons and thumbnails on a
   // results page routinely run to several kilobytes of base64 each. Converted
   // literally they bury the text they illustrate under walls of gibberish that
@@ -589,39 +723,107 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
     removeDataUriImages(content);
     removeIconLigatures(content);
 
-    // Remove empty paragraphs and divs
-    const emptyElements = content.querySelectorAll('p:empty, div:empty');
-    for (let i = 0; i < emptyElements.length; i++) {
-      emptyElements[i].parentNode.removeChild(emptyElements[i]);
+    // A button's text is a control label ("Copy link", "Show more"), unless
+    // it is the question of a disclosure or sits in a heading.
+    content.querySelectorAll('button').forEach(button => {
+      if (!button.matches('[class*="accordion"], [class*="collaps"]') &&
+          !button.closest('h1, h2, h3, h4, h5, h6, summary, dt, th, [aria-expanded], [aria-controls]')) {
+        button.remove();
+      }
+    });
+
+    content.querySelectorAll('p, div, section, aside').forEach(el => {
+      if (content.contains(el) && !el.querySelector('img, a, table, pre, h1, h2, h3, h4, h5, h6') &&
+          AD_LABEL.test(el.textContent.replace(/\s+/g, ' ').trim())) {
+        el.remove();
+      }
+    });
+
+    // <b><strong>x</strong></b> would come out as ****x****.
+    content.querySelectorAll('b b, b strong, strong b, strong strong, i i, i em, em i, em em')
+      .forEach(el => el.replaceWith(...el.childNodes));
+
+    // <code><pre> (GeeksforGeeks) would turn the block into inline code.
+    content.querySelectorAll('code').forEach(code => {
+      const pres = code.querySelectorAll('pre');
+      if (pres.length === 0) return;
+      const language = (code.getAttribute('class') || '').match(/(?:language|lang)-\S+/);
+      if (language) pres.forEach(pre => pre.classList.add(language[0]));
+      code.replaceWith(...code.childNodes);
+    });
+
+    cleanLinksAndImages(content, ctx.baseURI);
+
+    // Deepest first, so a list emptied of its items goes with them. Inside
+    // code an empty line element is a blank line of the code.
+    const blocks = content.querySelectorAll(
+      'p, div, section, li, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, figure, figcaption, tr');
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const block = blocks[i];
+      if (!block.closest('pre') && !block.textContent.replace(/[\s\u200B\u2060\uFEFF\u00AD]/g, '') &&
+          !block.querySelector('img, picture, video, audio, iframe, table, pre, hr, math')) {
+        block.remove();
+      }
     }
 
-    makeUrlsAbsolute(content, ctx.baseURI);
     return iframeWarnings;
   }
 
-  function makeUrlsAbsolute(content, baseURI) {
-    const links = content.querySelectorAll('a');
-    for (let i = 0; i < links.length; i++) {
-      if (links[i].getAttribute('href')) {
-        try {
-          links[i].setAttribute('href', new URL(links[i].getAttribute('href'), baseURI).href);
-        } catch (e) {}
-      }
-    }
+  // The whole text of a block that only labels an ad slot or a gallery step.
+  const AD_LABEL = /^(advertisement|advertising|sponsored( content)?|ads?|anzeige|werbung|publicité|publicidad|pubblicità|реклама)( [-–—:] (continue reading below|scroll to continue( with content)?|(story|article) continues below))?$|^image \d+ of \d+$/i;
 
-    const images = content.querySelectorAll('img');
-    for (let i = 0; i < images.length; i++) {
-      if (images[i].getAttribute('src')) {
-        try {
-          images[i].setAttribute('src', new URL(images[i].getAttribute('src'), baseURI).href);
-        } catch (e) {}
-      }
+  const TRACKING_PARAM = /^(utm_\w+|itm_\w+|fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|twclid|ttclid|igshid|mc_cid|mc_eid|_hsenc|_hsmi|mkt_tok|oly_anon_id|oly_enc_id|vero_id|ref_src|ref_url|cmpid|ncid|smid)$/i;
+
+  const SHARE_URL = /^(https?:)?\/\/(www\.)?(facebook\.com\/sharer|(twitter|x)\.com\/(intent|share)|pinterest\.[a-z.]+\/pin\/create|linkedin\.com\/(shareArticle|sharing)|reddit\.com\/submit|(api\.)?whatsapp\.com\/send\/?\?text=|wa\.me\/\?text=|t\.me\/share|flipboard\.com\/bookmarklet|bsky\.app\/intent|threads\.net\/intent)|^mailto:\?/i;
+
+  // Absolute, and without tracking parameters. The query is filtered as text:
+  // URLSearchParams would re-encode the parameters that stay, and signed image
+  // URLs stop working.
+  function cleanUrl(url, baseURI) {
+    let absolute;
+    try {
+      absolute = new URL(url, baseURI).href;
+    } catch (e) {
+      return url;
     }
+    const match = absolute.match(/^([^?#]*)\?([^#]*)(#.*)?$/);
+    if (!match) return absolute;
+    const kept = match[2].split('&').filter(pair => pair && !TRACKING_PARAM.test(pair.split('=')[0]));
+    return match[1] + (kept.length ? '?' + kept.join('&') : '') + (match[3] || '');
+  }
+
+  function cleanLinksAndImages(content, baseURI) {
+    content.querySelectorAll('img').forEach(img => {
+      if (/^[01]$/.test(img.getAttribute('width')) || /^[01]$/.test(img.getAttribute('height'))) {
+        img.remove(); // tracking pixel
+        return;
+      }
+      img.removeAttribute('title');
+      if (img.getAttribute('src')) img.setAttribute('src', cleanUrl(img.getAttribute('src'), baseURI));
+    });
+
+    content.querySelectorAll('a').forEach(a => a.removeAttribute('title'));
+    content.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href').trim();
+      if (SHARE_URL.test(href) && linkCharCount(a.parentElement) >= charCount(a.parentElement)) {
+        a.remove(); // a share bar; in a sentence the link is kept
+      } else if (!a.textContent.trim()) {
+        if (a.querySelector('img, picture, video')) a.replaceWith(...a.childNodes);
+        else a.remove();
+      } else if (!href || href === '#' || /^javascript:/i.test(href)) {
+        a.replaceWith(...a.childNodes); // a script-driven link goes nowhere; its text stays
+      } else {
+        a.setAttribute('href', cleanUrl(href, baseURI));
+      }
+    });
   }
 
   // ==========================================================================
   // TURNDOWN CONFIGURATION
   // ==========================================================================
+
+  const BLOCK_SELECTOR = 'address, article, aside, blockquote, details, div, dl, figure, footer, form, ' +
+    'h1, h2, h3, h4, h5, h6, header, hr, li, main, nav, ol, p, pre, section, table, ul';
 
   function configureTurndownService(settings) {
     const turndownService = new TurndownService({
@@ -648,6 +850,30 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
         }
       });
 
+      // A table that holds code or another table, sits inside one, or has a
+      // single row is layout (Hacker News, code samples): its cells are
+      // written as blocks. A data table gets one delimiter row after its first
+      // row, as wide as its widest row.
+      // Worked out once per table: per row or cell it would scan the table
+      // once for each of its cells.
+      const rowWidth = row => Array.from(row.cells).reduce((width, cell) => width + (cell.colSpan || 1), 0);
+      const shapes = new WeakMap();
+      const tableShape = node => {
+        // Selecting inside one table clones its rows without the table
+        // element; the selection root stands in for it.
+        let table = node.closest('table');
+        if (!table) for (table = node; table.parentElement; table = table.parentElement);
+        if (!shapes.has(table)) {
+          const rows = Array.from(table.querySelectorAll('tr'));
+          shapes.set(table, {
+            layout: rows.length < 2 || !!table.querySelector('pre, table') || !!table.parentElement?.closest('table'),
+            firstRow: rows[0],
+            width: rows.reduce((max, row) => Math.max(max, rowWidth(row)), 0)
+          });
+        }
+        return shapes.get(table);
+      };
+
       // Add custom table rules before default rules can process them
       turndownService.addRule('table', {
         filter: 'table',
@@ -659,26 +885,20 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
       turndownService.addRule('tableRow', {
         filter: 'tr',
         replacement: function(content, node) {
-          const cells = node.querySelectorAll('th, td');
-          let output = '|' + content + '\n';
-
-          // Check if this row contains th elements (header row)
-          const hasHeaderCell = Array.from(cells).some(cell => cell.nodeName === 'TH');
-
-          // Add separator row after header row
-          if (hasHeaderCell) {
-            const separator = '|' + Array.from(cells).map(() => ' --- |').join('') + '\n';
-            output += separator;
-          }
-
-          return output;
+          const table = tableShape(node);
+          if (table.layout) return '\n\n' + content + '\n\n';
+          if (node !== table.firstRow) return '|' + content + '\n';
+          return '|' + content + '  |'.repeat(table.width - rowWidth(node)) + '\n' +
+            '|' + ' --- |'.repeat(table.width) + '\n';
         }
       });
 
       turndownService.addRule('tableCell', {
         filter: ['th', 'td'],
-        replacement: function(content) {
-          return ' ' + content.trim() + ' |';
+        replacement: function(content, node) {
+          if (tableShape(node).layout) return '\n\n' + content + '\n\n';
+          const cell = content.trim().replace(/\|/g, '\\|').replace(/\s*\n\s*/g, '<br>');
+          return ' ' + cell + ' |' + '  |'.repeat((node.colSpan || 1) - 1);
         }
       });
     }
@@ -692,16 +912,37 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
       });
     }
 
-    if (!settings.includeLinks) {
-      turndownService.addRule('stripLinks', {
-        filter: function(node) {
-          return node.nodeName === 'A' && node.href;
-        },
-        replacement: function(content) {
-          return content;
-        }
-      });
-    }
+    // An empty link is dropped. A link around blocks (a teaser card) links
+    // the first line of text instead of wrapping headings in [ ].
+    turndownService.addRule('link', {
+      filter: function(node) {
+        return node.nodeName === 'A' && !!node.getAttribute('href');
+      },
+      replacement: function(content, node) {
+        if (!content.trim()) return '';
+        if (!settings.includeLinks) return content;
+        const href = node.getAttribute('href').replace(/([()])/g, '\\$1');
+        const title = (node.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        const target = '](' + href + (title ? ' "' + title.replace(/"/g, '\\"') + '"' : '') + ')';
+        if (node.closest('h1, h2, h3, h4, h5, h6')) return '[' + content.replace(/\s+/g, ' ').trim() + target;
+        if (!node.querySelector(BLOCK_SELECTOR)) return '[' + content + target;
+        const lines = content.trim().split('\n');
+        const [, marker, text] = lines[0].match(/^((?:#{1,6} |[-*+] +|\d+\. +|> )?)(.*)$/);
+        lines[0] = marker + '[' + text + target;
+        return '\n\n' + lines.join('\n') + '\n\n';
+      }
+    });
+
+    // Turndown treats an unknown element as inline, so a custom element that
+    // wraps blocks would glue a code fence to the text before it.
+    turndownService.addRule('blockCustomElement', {
+      filter: function(node) {
+        return node.nodeName.includes('-') && !!node.querySelector(BLOCK_SELECTOR);
+      },
+      replacement: function(content) {
+        return '\n\n' + content + '\n\n';
+      }
+    });
 
     turndownService.addRule('fencedCodeBlock', {
       filter: function(node) {
@@ -745,10 +986,29 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
   // POST-PROCESSING
   // ==========================================================================
 
+  // Whitespace fixes apply outside fenced code only: inside a fence a
+  // "# comment" line is not a heading and blank lines are the code's own.
+  const FENCED_BLOCK = /^[ \t]*((`|~)\2{2,})[^\n]*\n[\s\S]*?^[ \t]*\1\2*[ \t]*$/gm;
+
+  function tidyMarkdown(markdown) {
+    const tidy = text => text
+      .replace(/[\u00A0\u202F]/g, ' ')
+      .replace(/[\u200B\u2060\uFEFF\u00AD]/g, '')
+      .replace(/^[ \t]+$/gm, '')
+      .replace(/[ \t]+(?=\n\n|$)/g, '')
+      .replace(/([^\n])(\n#{1,6} )/g, '$1\n\n$2')
+      .replace(/\n{3,}/g, '\n\n');
+    let result = '';
+    let last = 0;
+    for (const fence of markdown.matchAll(FENCED_BLOCK)) {
+      result += tidy(markdown.slice(last, fence.index)) + fence[0];
+      last = fence.index + fence[0].length;
+    }
+    return result + tidy(markdown.slice(last));
+  }
+
   function postProcessMarkdown(markdown, settings, articleData, ctx) {
-    markdown = markdown.replace(/\n{3,}/g, '\n\n');
-    markdown = markdown.replace(/([^\n])(\n#{1,6} )/g, '$1\n\n$2');
-    markdown = markdown.replace(/(\n[*\-+] [^\n]+)(\n[*\-+] )/g, '$1\n$2');
+    markdown = tidyMarkdown(markdown).trim();
 
     if (settings.includeMetadata && settings.metadataFormat) {
       const metadataText = formatMetadata(settings.metadataFormat, articleData, ctx);
@@ -765,7 +1025,7 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
     const pageUrl = (ctx && ctx.url) || '';
     try {
       const metadata = {
-        title: (articleData && articleData.title) || pageTitle || 'Untitled',
+        title: ((articleData && articleData.title) || pageTitle || 'Untitled').replace(/\s+/g, ' ').trim(),
         url: pageUrl,
         date: (articleData && articleData.publishedTime) || '',
         author: (articleData && articleData.author) || '',
@@ -817,6 +1077,13 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
     };
 
     const docClone = doc.cloneNode(true);
+    docClone.querySelectorAll('iframe').forEach((frame, i) => {
+      frame.setAttribute('data-unshell-frame', String(i));
+    });
+    if (settings.contentScope !== 'selection' && docClone.body) {
+      if (ctx.live) removeUndrawn(doc.body, docClone.body);
+      removePageClutter(docClone.body, settings.contentScope === 'fullPage');
+    }
     let content;
     let articleData = null;
     let textLength = 0;
@@ -886,10 +1153,22 @@ var UnshellConvert = typeof UnshellConvert !== 'undefined' ? UnshellConvert : (f
         hasTables: markdown.includes('|---')
       });
 
+      // The page's own H1 is the title when it is the document title, or the
+      // document title less its " | Site" suffix; an H1 in the page banner is
+      // the site's logo. The clone is read because its heading permalinks are
+      // gone. If the content keeps that H1 it is not repeated above it.
       if (settings.includeTitle) {
-        const pageTitle = (ctx.title || '').trim();
-        if (pageTitle.length > 0) {
-          markdown = `# ${pageTitle}\n\n${markdown}`;
+        const pageTitle = ((articleData && articleData.title) || ctx.title).replace(/\s+/g, ' ').trim();
+        const textOf = heading => heading.textContent.replace(/\s+/g, ' ').trim();
+        const heading = Array.from(docClone.querySelectorAll('h1')).find(h1 => {
+          const text = textOf(h1);
+          const banner = h1.closest('header, [role="banner"]');
+          return !!text && !(banner && (banner.matches('[role="banner"]') || !banner.parentElement.closest(SECTIONING))) &&
+            (text === pageTitle || (pageTitle.startsWith(text) && /^\s*[|\-–—:·»]/.test(pageTitle.slice(text.length))));
+        });
+        const title = heading ? textOf(heading) : pageTitle;
+        if (title && !Array.from(content.querySelectorAll('h1')).some(h1 => textOf(h1) === title)) {
+          markdown = `# ${title}\n\n${markdown}`;
         }
       }
 
